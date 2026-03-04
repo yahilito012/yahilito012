@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter
+from fastapi import FastAPI, APIRouter, HTTPException
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -6,10 +6,11 @@ import os
 import logging
 from pathlib import Path
 from pydantic import BaseModel, Field, ConfigDict
-from typing import List
+from typing import List, Optional
 import uuid
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
+from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
 
 
 ROOT_DIR = Path(__file__).parent
@@ -50,6 +51,21 @@ class StatusCheck(BaseModel):
 class StatusCheckCreate(BaseModel):
     client_name: str
 
+class AnalyzeScreenRequest(BaseModel):
+    image_base64: str
+    question: Optional[str] = "¿Qué ves en esta pantalla? Describe detalladamente."
+    session_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+
+class AnalyzeScreenResponse(BaseModel):
+    response: str
+    session_id: str
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+class ChatRequest(BaseModel):
+    question: str
+    session_id: str
+    image_base64: Optional[str] = None
+
 # Add your routes to the router instead of directly to app
 @api_router.get("/")
 async def root():
@@ -78,6 +94,93 @@ async def get_status_checks():
             check['timestamp'] = datetime.fromisoformat(check['timestamp'])
     
     return status_checks
+
+@api_router.post("/analyze-screen", response_model=AnalyzeScreenResponse)
+async def analyze_screen(request: AnalyzeScreenRequest):
+    try:
+        # Initialize LlmChat with GPT-4 Vision
+        api_key = os.environ.get('EMERGENT_LLM_KEY')
+        if not api_key:
+            raise HTTPException(status_code=500, detail="API key not configured")
+        
+        chat = LlmChat(
+            api_key=api_key,
+            session_id=request.session_id,
+            system_message="Eres un asistente visual inteligente que ayuda a los usuarios analizando lo que ven en su pantalla. Responde en español de manera clara, útil y concisa."
+        ).with_model("openai", "gpt-4o")
+        
+        # Create image content from base64
+        image_content = ImageContent(image_base64=request.image_base64)
+        
+        # Create user message with image
+        user_message = UserMessage(
+            text=request.question,
+            file_contents=[image_content]
+        )
+        
+        # Send message and get response
+        response = await chat.send_message(user_message)
+        
+        # Store in database
+        capture_doc = {
+            "id": str(uuid.uuid4()),
+            "session_id": request.session_id,
+            "question": request.question,
+            "response": response,
+            "timestamp": datetime.now(timezone.utc).isoformat()
+        }
+        await db.screen_captures.insert_one(capture_doc)
+        
+        return AnalyzeScreenResponse(
+            response=response,
+            session_id=request.session_id,
+            timestamp=datetime.now(timezone.utc)
+        )
+    except Exception as e:
+        logger.error(f"Error analyzing screen: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@api_router.post("/chat")
+async def chat_with_ai(request: ChatRequest):
+    try:
+        api_key = os.environ.get('EMERGENT_LLM_KEY')
+        if not api_key:
+            raise HTTPException(status_code=500, detail="API key not configured")
+        
+        chat = LlmChat(
+            api_key=api_key,
+            session_id=request.session_id,
+            system_message="Eres un asistente visual inteligente. Responde en español de manera clara y útil."
+        ).with_model("openai", "gpt-4o")
+        
+        # Create user message
+        if request.image_base64:
+            image_content = ImageContent(image_base64=request.image_base64)
+            user_message = UserMessage(
+                text=request.question,
+                file_contents=[image_content]
+            )
+        else:
+            user_message = UserMessage(text=request.question)
+        
+        response = await chat.send_message(user_message)
+        
+        return {"response": response, "session_id": request.session_id}
+    except Exception as e:
+        logger.error(f"Error in chat: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@api_router.get("/capture-history/{session_id}")
+async def get_capture_history(session_id: str):
+    try:
+        captures = await db.screen_captures.find(
+            {"session_id": session_id}, 
+            {"_id": 0}
+        ).sort("timestamp", -1).limit(20).to_list(20)
+        return {"captures": captures}
+    except Exception as e:
+        logger.error(f"Error getting history: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 # Include the router in the main app
 app.include_router(api_router)
